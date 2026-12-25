@@ -1,4 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
+import {
+  DEFAULT_TRASH_FEE, TAX_YEAR, isDetroitZip, millsFor, sharedZipCity,
+  taxableValueAfterSale, yearlyTax,
+} from "./detroitTaxes";
 
 const STORAGE_KEY = "real-estate-analyzer-v5";
 
@@ -36,6 +40,10 @@ const DEFAULTS = {
   taxes: 400,
   homesteadYearlyTaxes: 0,
   nonHomesteadYearlyTaxes: 0,
+  sev: 0,
+  ownerSharePct: 0,
+  trashFee: DEFAULT_TRASH_FEE,
+  sellerYearlyTaxes: 0,
   insurance: 175,
   utilities: 160,
   floodInsuranceRequired: false,
@@ -55,14 +63,7 @@ const ZIP_GUIDANCE = {
   "43610": { marketNote: "Toledo value area. Price discipline matters.", marketRentToday: "2-bed: $675–825 | 3-bed: $825–1,000", marketRentImproved: "2-bed: $750–900 | 3-bed: $900–1,100", section8: "2-bed: ~$950–1,150 | 3-bed: ~$1,150–1,400" },
 };
 
-const TAX_REFERENCE = [
-  { sev: 50000,  homestead: 3397,  nonHomestead: 4306  },
-  { sev: 60000,  homestead: 4077,  nonHomestead: 5168  },
-  { sev: 70000,  homestead: 4756,  nonHomestead: 6029  },
-  { sev: 80000,  homestead: 5436,  nonHomestead: 6890  },
-  { sev: 90000,  homestead: 6115,  nonHomestead: 7751  },
-  { sev: 100000, homestead: 6795,  nonHomestead: 8613  },
-];
+const TAX_REFERENCE_SEVS = [50000, 60000, 70000, 80000, 90000, 100000];
 
 function sanitizeNumber(raw, fallback = 0) {
   const cleaned = String(raw ?? "").replace(/[^\d.-]/g, "");
@@ -85,13 +86,37 @@ function calcMortgage(price, dpPct, rate) {
   return loan * ((mr * Math.pow(1 + mr, n)) / (Math.pow(1 + mr, n) - 1));
 }
 function calcPmi(price, dpPct, pmiRate) { return (price * (1 - dpPct) * pmiRate) / 12; }
+// Your unit's share of the building. Blank or 0 = split evenly between units.
+function ownerShare(inputs) {
+  const units = inputs.units > 0 ? inputs.units : 1;
+  return inputs.ownerSharePct > 0 ? Math.min(inputs.ownerSharePct, 100) / 100 : 1 / units;
+}
+// Monthly taxes at a given price. A typed yearly amount always wins; then the
+// Detroit estimate; then the monthly fallback for ZIPs outside Detroit.
+function monthlyTaxes(price, inputs, livingThere) {
+  const typed = livingThere ? inputs.homesteadYearlyTaxes : inputs.nonHomesteadYearlyTaxes;
+  if (typed > 0) return typed / 12;
+  if (!isDetroitZip(inputs.zip)) return inputs.taxes;
+  return yearlyTax({ price, sev: inputs.sev, trashFee: inputs.trashFee,
+    ownerShare: livingThere ? ownerShare(inputs) : 0 }) / 12;
+}
 function perDoorAtPrice(price, inputs, totalRent, flood) {
   const units = inputs.units > 0 ? inputs.units : 1;
-  const taxes = inputs.nonHomesteadYearlyTaxes > 0 ? inputs.nonHomesteadYearlyTaxes / 12 : inputs.taxes;
   const expenses = calcMortgage(price, inputs.downPaymentPercent, inputs.interestRate)
     + calcPmi(price, inputs.downPaymentPercent, inputs.annualPmiRate)
-    + taxes + inputs.insurance + inputs.utilities + totalRent * 0.08 + flood;
+    + monthlyTaxes(price, inputs, false) + inputs.insurance + inputs.utilities + totalRent * 0.08 + flood;
   return (totalRent * 0.95 - expenses) / units;
+}
+// Highest price (rounded down to $100) that still meets the target per door.
+function maxOffer(inputs, totalRent, flood) {
+  const ok = (p) => perDoorAtPrice(p, inputs, totalRent, flood) >= inputs.targetPerDoor;
+  if (!ok(1000)) return 0;
+  let lo = 10, hi = 100000; // hundreds of dollars: $1,000 to $10,000,000
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (ok(mid * 100)) lo = mid; else hi = mid - 1;
+  }
+  return lo * 100;
 }
 function compute(inputs) {
   const flood   = inputs.floodInsuranceRequired ? inputs.floodInsurance : 0;
@@ -102,10 +127,12 @@ function compute(inputs) {
   const loan    = inputs.purchasePrice - dp;
   const mortgage = calcMortgage(inputs.purchasePrice, inputs.downPaymentPercent, inputs.interestRate);
   const pmi     = calcPmi(inputs.purchasePrice, inputs.downPaymentPercent, inputs.annualPmiRate);
-  const hTaxMo  = inputs.homesteadYearlyTaxes > 0 ? inputs.homesteadYearlyTaxes / 12 : inputs.taxes;
-  const nhTaxMo = inputs.nonHomesteadYearlyTaxes > 0 ? inputs.nonHomesteadYearlyTaxes / 12 : inputs.taxes;
+  const hTaxMo  = monthlyTaxes(inputs.purchasePrice, inputs, true);
+  const nhTaxMo = monthlyTaxes(inputs.purchasePrice, inputs, false);
   const ownerMaint = inputs.rentUnit1 * 0.08;
   const ownerOOP   = mortgage + pmi + hTaxMo + inputs.insurance + inputs.utilities + flood + ownerMaint - inputs.rentUnit1;
+  const firstYearTaxMo = inputs.sellerYearlyTaxes / 12;
+  const firstYearOOP   = ownerOOP - hTaxMo + firstYearTaxMo;
   const curTotal = inputs.rentUnit1 + inputs.currentYourUnitRent;
   const curMaint = curTotal * 0.08;
   const curOpEx  = nhTaxMo + inputs.insurance + inputs.utilities + curMaint + flood;
@@ -122,14 +149,12 @@ function compute(inputs) {
   const impCF    = impTotal * 0.95 - impOpEx - impDebt;
   const impPerDoor = impCF / units;
   const impCoC   = totalCash > 0 ? (impCF * 12 / totalCash) * 100 : 0;
-  let mao = 0;
-  for (let p = inputs.purchasePrice; p >= 1000; p -= 1000) {
-    if (perDoorAtPrice(p, { ...inputs, units }, impTotal, flood) >= inputs.targetPerDoor) { mao = p; break; }
-  }
+  const mao        = maxOffer(inputs, impTotal, flood);
+  const maoCurrent = maxOffer(inputs, curTotal, flood);
   return {
     flood, dp, closing, totalCash, loan, mortgage, pmi, hTaxMo, nhTaxMo,
     ownerOOP, ownerMaint, curTotal, curMaint, curOpEx, curNoi, curDebt, curCF, curPerDoor, curCoC,
-    impTotal, impMaint, impOpEx, impNoi, impDebt, impCF, impPerDoor, impCoC, mao,
+    impTotal, impMaint, impOpEx, impNoi, impDebt, impCF, impPerDoor, impCoC, mao, maoCurrent, firstYearTaxMo, firstYearOOP,
     passStatus: impPerDoor >= inputs.targetPerDoor ? "PASS" : "FAIL",
   };
 }
@@ -223,7 +248,9 @@ function ScenarioCard({ title, pass, children }) {
 }
 
 function AnalyzeTab({ inputs, set, setWhole, setNum, reset, setSavedDeals, results }) {
-  const fg = { display:"grid", gridTemplateColumns:"repeat(2, minmax(0,1fr))", gap:12, marginTop:4 };
+  const fg = { display:"grid", gridTemplateColumns:"repeat(2, minmax(0,1fr))", gap:12, marginTop:4, alignItems:"end" };
+  const detroit = isDetroitZip(inputs.zip);
+  const sharedCity = sharedZipCity(inputs.zip);
 
   function saveDeal() {
     setSavedDeals((p) => [{
@@ -288,17 +315,44 @@ function AnalyzeTab({ inputs, set, setWhole, setNum, reset, setSavedDeals, resul
         </div>
       </Card>
 
+      <Card title="Property taxes">
+        <div style={{ fontSize:13, color:C.textSecondary, margin:"8px 0 12px", lineHeight:1.45 }}>
+          {detroit
+            ? `Calculated from the price with Detroit's ${TAX_YEAR} rates, after the sale resets the taxable value.`
+            : "Automatic taxes only cover Detroit ZIPs. Enter this property's taxes yourself."}
+          {sharedCity && (
+            <div style={{ color:C.red, marginTop:6 }}>
+              {`This ZIP also covers ${sharedCity}, which has its own rate. Check which city the property is in.`}
+            </div>
+          )}
+        </div>
+        <div style={fg}>
+          {detroit && <>
+            <Field label="Current SEV" value={inputs.sev} hint="Optional. Used if above half the price"
+              onChange={(e) => setWhole("sev", e.target.value)} />
+            <Field label="Your unit, % of building" value={inputs.ownerSharePct} hint="0 = split evenly by unit"
+              onChange={(e) => setWhole("ownerSharePct", e.target.value)} />
+            <Field label="Trash fees / yr" value={inputs.trashFee} hint="$270 each. Confirm one or two"
+              onChange={(e) => setWhole("trashFee", e.target.value)} />
+          </>}
+          {!detroit && (
+            <Field label="Monthly taxes" value={inputs.taxes} hint="Used if no yearly amount below"
+              onChange={(e) => setWhole("taxes", e.target.value)} />
+          )}
+          <Field label="Seller's taxes / yr" value={inputs.sellerYearlyTaxes} hint="Optional. For your first year"
+            onChange={(e) => setWhole("sellerYearlyTaxes", e.target.value)} />
+          <Field label="Living there / yr" value={inputs.homesteadYearlyTaxes} hint={detroit ? "Optional. Replaces estimate" : "After the sale"}
+            onChange={(e) => setWhole("homesteadYearlyTaxes", e.target.value)} />
+          <Field label="Full rental / yr" value={inputs.nonHomesteadYearlyTaxes} hint={detroit ? "Optional. Replaces estimate" : "After the sale"}
+            onChange={(e) => setWhole("nonHomesteadYearlyTaxes", e.target.value)} />
+        </div>
+      </Card>
+
       <Card title="Expenses">
         <div style={fg}>
-          <Field label="Monthly taxes (fallback)" value={inputs.taxes}
-            onChange={(e) => setWhole("taxes", e.target.value)} />
           <Field label="Monthly insurance" value={inputs.insurance}
             onChange={(e) => setWhole("insurance", e.target.value)} />
-          <Field label="Homestead taxes / yr" value={inputs.homesteadYearlyTaxes}
-            onChange={(e) => setWhole("homesteadYearlyTaxes", e.target.value)} />
-          <Field label="Non-homestead taxes / yr" value={inputs.nonHomesteadYearlyTaxes}
-            onChange={(e) => setWhole("nonHomesteadYearlyTaxes", e.target.value)} />
-          <Field label="Water / utilities" value={inputs.utilities} span={2}
+          <Field label="Water / utilities" value={inputs.utilities}
             onChange={(e) => setWhole("utilities", e.target.value)} />
         </div>
         <div style={{ marginTop:14, paddingTop:14, borderTop:`1px solid ${C.border}` }}>
@@ -333,6 +387,8 @@ function ResultsTab({ inputs, results }) {
   const zipG = ZIP_GUIDANCE[inputs.zip] || { marketNote:"No guidance for this ZIP.", marketRentToday:"—", marketRentImproved:"—", section8:"Verify manually." };
   const curPass = results.curPerDoor >= inputs.targetPerDoor;
   const impPass = results.impPerDoor >= inputs.targetPerDoor;
+  const detroit = isDetroitZip(inputs.zip);
+  const share   = ownerShare(inputs);
   return (
     <>
       <Card title="Cash required">
@@ -352,25 +408,44 @@ function ResultsTab({ inputs, results }) {
       </Card>
 
       <Card title="Monthly costs (non-debt)">
-        <Row label="Homestead taxes"     value={fmtDec(results.hTaxMo)}  color="red" />
-        <Row label="Non-homestead taxes" value={fmtDec(results.nhTaxMo)} color="red" />
+        <Row label="Taxes, living there" value={fmtDec(results.hTaxMo)}  color="red" />
+        <Row label="Taxes, full rental" value={fmtDec(results.nhTaxMo)} color="red" />
         <Row label="Insurance"           value={fmt(inputs.insurance)}   color="red" />
         <Row label="Utilities"           value={fmt(inputs.utilities)}   color="red" />
         {results.flood > 0 && <Row label="Flood insurance" value={fmt(results.flood)} color="red" />}
         <Row label="Maintenance (8% of rent)" value="varies" last />
       </Card>
 
+      {detroit && (
+        <Card title="How taxes were figured">
+          <Row label="Taxable value after sale" value={fmt(taxableValueAfterSale(inputs.purchasePrice, inputs.sev))} />
+          <Row label={`Living there (${Math.round(share * 100)}% yours)`}
+            value={inputs.homesteadYearlyTaxes > 0 ? "You entered it" : `${millsFor(share).toFixed(4)} mills`} />
+          <Row label="Full rental"
+            value={inputs.nonHomesteadYearlyTaxes > 0 ? "You entered it" : `${millsFor(0).toFixed(4)} mills`} last />
+          <div style={{ fontSize:12, color:C.textTertiary, marginTop:6, lineHeight:1.45 }}>
+            {`${TAX_YEAR} Wayne County rates, plus a 1% city fee and trash. The reset hits the year after you buy. An estimate, not a bill.`}
+          </div>
+        </Card>
+      )}
+
       <Card title="While living there">
         <Row label="Rent collected"      value={fmt(inputs.rentUnit1)}      color="green" />
         <Row label="Maintenance reserve" value={fmtDec(results.ownerMaint)} color="red" />
         <Row label="Out of pocket / mo"  value={fmtDec(results.ownerOOP)}
-          color={results.ownerOOP < 0 ? "green" : "red"} last large />
+          color={results.ownerOOP < 0 ? "green" : "red"} last={!inputs.sellerYearlyTaxes} large />
+        {inputs.sellerYearlyTaxes > 0 && (
+          <Row label="First year, before reset" value={fmtDec(results.firstYearOOP)}
+            color={results.firstYearOOP < 0 ? "green" : "red"} last />
+        )}
       </Card>
 
       <Card title="Max allowable offer">
         <Row label="Target / door" value={fmt(inputs.targetPerDoor)} />
-        <Row label="MAO" value={results.mao > 0 ? fmt(results.mao) : "Not achievable"}
-          color={results.mao > 0 ? "green" : "red"} last large />
+        <Row label="At full rent" value={results.mao > 0 ? fmt(results.mao) : "Not achievable"}
+          color={results.mao > 0 ? "green" : "red"} large />
+        <Row label="At current rents" value={results.maoCurrent > 0 ? fmt(results.maoCurrent) : "Not achievable"}
+          color={results.maoCurrent > 0 ? "green" : "red"} last large />
       </Card>
 
       <ScenarioCard title="After move-out — current rents" pass={curPass}>
@@ -407,14 +482,18 @@ function ResultsTab({ inputs, results }) {
         <Row label="Section 8"     value={zipG.section8}           color="green" last />
       </Card>
 
-      <Card title="Tax reference — SEV estimates">
-        {TAX_REFERENCE.map(({ sev, homestead, nonHomestead }, i) => (
-          <Row key={sev} label={`SEV ${fmt(sev)}`}
-            value={`${fmt(homestead)} / ${fmt(nonHomestead)}`}
-            last={i === TAX_REFERENCE.length - 1} />
-        ))}
-        <div style={{ fontSize:12, color:C.textTertiary, marginTop:6 }}>Homestead / non-homestead per year</div>
-      </Card>
+      {detroit && (
+        <Card title={`Detroit tax reference — ${TAX_YEAR} rates`}>
+          {TAX_REFERENCE_SEVS.map((sev, i) => {
+            const at = (ownerPart) => fmt(sev * millsFor(ownerPart) / 1000);
+            return (
+              <Row key={sev} label={`SEV ${fmt(sev)}`} value={`${at(1)} / ${at(0)}`}
+                last={i === TAX_REFERENCE_SEVS.length - 1} />
+            );
+          })}
+          <div style={{ fontSize:12, color:C.textTertiary, marginTop:6 }}>Full homestead / non-homestead per year, before fees</div>
+        </Card>
+      )}
     </>
   );
 }
@@ -451,7 +530,7 @@ function DealsTab({ savedDeals, setSavedDeals, setInputs, setActiveTab }) {
                   { label:"While there / mo",   value:fmtDec(deal.ownerOOP),   color: deal.ownerOOP < 0 ? "green" : "red" },
                   { label:"Per door (current)", value:fmtDec(deal.curPerDoor), color: deal.curPerDoor >= deal.targetPerDoor ? "green" : "red" },
                   { label:"Per door (full)",    value:fmtDec(deal.impPerDoor), color: deal.impPerDoor >= deal.targetPerDoor ? "green" : "red" },
-                  { label:"MAO",                value: deal.mao > 0 ? fmt(deal.mao) : "—", color:null },
+                  { label:"Max offer (full)",                value: deal.mao > 0 ? fmt(deal.mao) : "—", color:null },
                   { label:"Purchase price",     value:fmt(deal.purchasePrice), color:null },
                 ].map(({ label, value, color }) => (
                   <div key={label} style={{ background:C.surfaceBg, borderRadius:8, padding:"8px 10px" }}>
