@@ -65,19 +65,24 @@ const ZIP_GUIDANCE = {
 
 const TAX_REFERENCE_SEVS = [50000, 60000, 70000, 80000, 90000, 100000];
 
-function sanitizeNumber(raw, fallback = 0) {
-  const cleaned = String(raw ?? "").replace(/[^\d.-]/g, "");
-  if (!cleaned || cleaned === "-" || cleaned === "." || cleaned === "-.") return fallback;
-  const parsed = Number(cleaned);
-  return Number.isFinite(parsed) ? parsed : fallback;
+// Dollar amounts: accepts $, commas and cents.
+function parseMoney(raw) {
+  const n = Number(String(raw ?? "").replace(/[^\d.]/g, ""));
+  return Number.isFinite(n) ? Math.round(n * 100) / 100 : 0;
 }
-function sanitizeWhole(raw) {
-  const digits = String(raw ?? "").replace(/\D/g, "").replace(/^0+/, "");
-  return digits === "" ? 0 : Number(digits);
+// Percent boxes: "7.2", "7.2%" and "0.072" all mean 7.2%. Stored as 0.072.
+// percentFrom: numbers this big or bigger are read as a percent, smaller ones as a decimal.
+// PMI runs under 1%, so its box uses 0.1: "0.8" and "0.008" both mean 0.8%.
+function parsePercent(raw, percentFrom = 1) {
+  const text = String(raw ?? "");
+  const n = Number(text.replace(/[^\d.]/g, ""));
+  if (!Number.isFinite(n)) return 0;
+  return text.includes("%") || n >= percentFrom ? n / 100 : n;
 }
 const fmt    = (n) => Number.isFinite(n) ? new Intl.NumberFormat("en-US", { style:"currency", currency:"USD", maximumFractionDigits:0 }).format(n) : "$0";
 const fmtDec = (n) => Number.isFinite(n) ? new Intl.NumberFormat("en-US", { style:"currency", currency:"USD", maximumFractionDigits:2 }).format(n) : "$0.00";
 const fmtPct = (n) => Number.isFinite(n) ? `${n.toFixed(1)}%` : "0.0%";
+const fmtRate = (n) => `${Number((Number(n || 0) * 100).toFixed(4))}%`;
 const fmtW   = (v) => { const n = Number(v ?? 0); return Number.isFinite(n) ? n.toLocaleString("en-US") : "0"; };
 
 function calcMortgage(price, dpPct, rate) {
@@ -216,15 +221,21 @@ function MetricGrid({ items }) {
 }
 
 function Field({ label, value, onChange, type="whole", span=1, disabled=false, hint, placeholder="" }) {
+  // While you type, show exactly what you typed. Tidy it up when you leave the box.
+  const [draft, setDraft] = useState(null);
+  const shown = type==="whole" ? fmtW(value) : type==="percent" ? fmtRate(value) : String(value??"");
   return (
     <label style={{ display:"flex", flexDirection:"column", gridColumn:`span ${span}` }}>
       <span style={{ fontSize:13, color:C.textSecondary, marginBottom:4 }}>{label}</span>
       {hint && <span style={{ fontSize:11, color:C.textTertiary, marginBottom:4 }}>{hint}</span>}
       <input type="text"
-        value={type==="whole" ? fmtW(value) : String(value??"")}
+        inputMode={type==="text" ? "numeric" : "decimal"}
+        value={draft ?? shown}
+        onFocus={(e) => e.target.select()}
+        onBlur={() => setDraft(null)}
         disabled={disabled}
         placeholder={placeholder}
-        onChange={onChange}
+        onChange={(e) => { if (type !== "text") setDraft(e.target.value); onChange(e); }}
         style={{ width:"100%", padding:"10px 12px", borderRadius:8,
           border:`1px solid ${C.borderStrong}`,
           background: disabled ? C.surfaceBg : C.cardBg,
@@ -247,7 +258,7 @@ function ScenarioCard({ title, pass, children }) {
   );
 }
 
-function AnalyzeTab({ inputs, set, setWhole, setNum, reset, setSavedDeals, results }) {
+function AnalyzeTab({ inputs, set, setWhole, setPct, reset, setSavedDeals, results }) {
   const fg = { display:"grid", gridTemplateColumns:"repeat(2, minmax(0,1fr))", gap:12, marginTop:4, alignItems:"end" };
   const detroit = isDetroitZip(inputs.zip);
   const sharedCity = sharedZipCity(inputs.zip);
@@ -276,7 +287,7 @@ function AnalyzeTab({ inputs, set, setWhole, setNum, reset, setSavedDeals, resul
           <Field label="ZIP code" value={inputs.zip} type="text"
             onChange={(e) => set("zip", e.target.value.replace(/\D/g,"").slice(0,5))} />
           <Field label="Units" value={inputs.units}
-            onChange={(e) => setWhole("units", e.target.value)} />
+            onChange={(e) => set("units", Math.floor(parseMoney(e.target.value)))} />
           <Field label="Purchase price" value={inputs.purchasePrice}
             onChange={(e) => setWhole("purchasePrice", e.target.value)} />
           <Field label="Target / door" value={inputs.targetPerDoor}
@@ -286,16 +297,18 @@ function AnalyzeTab({ inputs, set, setWhole, setNum, reset, setSavedDeals, resul
 
       <Card title="Financing">
         <div style={fg}>
-          <Field label="Down payment %" value={inputs.downPaymentPercent} type="decimal"
-            hint="e.g. 0.03 = 3%"
-            onChange={(e) => setNum("downPaymentPercent", e.target.value)} />
-          <Field label="Interest rate" value={inputs.interestRate} type="decimal"
-            hint="e.g. 0.065 = 6.5%"
-            onChange={(e) => setNum("interestRate", e.target.value)} />
-          <Field label="Annual PMI rate" value={inputs.annualPmiRate} type="decimal"
-            onChange={(e) => setNum("annualPmiRate", e.target.value)} />
-          <Field label="Closing cost %" value={inputs.closingPercent} type="decimal"
-            onChange={(e) => setNum("closingPercent", e.target.value)} />
+          <Field label="Down payment %" value={inputs.downPaymentPercent} type="percent"
+            hint="Type 3 or 0.03"
+            onChange={(e) => setPct("downPaymentPercent", e.target.value)} />
+          <Field label="Interest rate" value={inputs.interestRate} type="percent"
+            hint="Type 6.5 or 0.065"
+            onChange={(e) => setPct("interestRate", e.target.value)} />
+          <Field label="Annual PMI rate" value={inputs.annualPmiRate} type="percent"
+            hint="Type 0.8 or 0.008"
+            onChange={(e) => setPct("annualPmiRate", e.target.value, 0.1)} />
+          <Field label="Closing cost %" value={inputs.closingPercent} type="percent"
+            hint="Type 3 or 0.03"
+            onChange={(e) => setPct("closingPercent", e.target.value)} />
           <Field label="CapEx / reno" value={inputs.capex} span={2}
             placeholder="Enter renovation budget"
             onChange={(e) => setWhole("capex", e.target.value)} />
@@ -410,8 +423,8 @@ function ResultsTab({ inputs, results }) {
       <Card title="Monthly costs (non-debt)">
         <Row label="Taxes, living there" value={fmtDec(results.hTaxMo)}  color="red" />
         <Row label="Taxes, full rental" value={fmtDec(results.nhTaxMo)} color="red" />
-        <Row label="Insurance"           value={fmt(inputs.insurance)}   color="red" />
-        <Row label="Utilities"           value={fmt(inputs.utilities)}   color="red" />
+        <Row label="Insurance"           value={fmtDec(inputs.insurance)} color="red" />
+        <Row label="Utilities"           value={fmtDec(inputs.utilities)} color="red" />
         {results.flood > 0 && <Row label="Flood insurance" value={fmt(results.flood)} color="red" />}
         <Row label="Maintenance (8% of rent)" value="varies" last />
       </Card>
@@ -558,8 +571,8 @@ function DealsTab({ savedDeals, setSavedDeals, setInputs, setActiveTab }) {
 export default function App() {
   const [inputs, setInputs] = useState(DEFAULTS);
   const set      = (k, v)   => setInputs((p) => ({ ...p, [k]: v }));
-  const setWhole = (k, raw) => set(k, sanitizeWhole(raw));
-  const setNum   = (k, raw) => set(k, sanitizeNumber(raw, 0));
+  const setWhole = (k, raw) => set(k, parseMoney(raw));
+  const setPct   = (k, raw, percentFrom) => set(k, parsePercent(raw, percentFrom));
   const reset    = ()       => setInputs(DEFAULTS);
 
   const [activeTab,  setActiveTab]  = useState("analyze");
@@ -627,7 +640,7 @@ export default function App() {
       {/* Content */}
       <div style={{ maxWidth:600, margin:"0 auto", padding:"16px 16px 48px" }}>
         {activeTab === "analyze" && (
-          <AnalyzeTab inputs={inputs} set={set} setWhole={setWhole} setNum={setNum}
+          <AnalyzeTab inputs={inputs} set={set} setWhole={setWhole} setPct={setPct}
             reset={reset} setSavedDeals={setSavedDeals} results={results} />
         )}
         {activeTab === "results" && <ResultsTab inputs={inputs} results={results} />}
