@@ -189,13 +189,13 @@ function Card({ title, children }) {
   );
 }
 
-function Row({ label, value, color, last=false, large=false }) {
+function Row({ label, value, color, last=false, large=false, wrap=false }) {
   return (
     <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center",
       padding:"9px 0", borderBottom: last ? "none" : `1px solid ${C.border}` }}>
       <span style={{ fontSize:14, color:C.textSecondary, paddingRight:8, flexShrink:1 }}>{label}</span>
       <span style={{ fontSize:large?20:14, fontWeight:large?600:500, color:vc(color),
-        fontVariantNumeric:"tabular-nums", whiteSpace:"nowrap", flexShrink:0 }}>
+        fontVariantNumeric:"tabular-nums", whiteSpace: wrap ? "normal" : "nowrap", textAlign:"right", flexShrink: wrap ? 1 : 0 }}>
         {value}
       </span>
     </div>
@@ -476,10 +476,10 @@ function ResultsTab({ inputs, results }) {
 
       <Card title="ZIP guidance">
         <Row label="ZIP"           value={inputs.zip} />
-        <Row label="Note"          value={zipG.marketNote} />
-        <Row label="Rent today"    value={zipG.marketRentToday}    color="green" />
-        <Row label="Rent improved" value={zipG.marketRentImproved} color="green" />
-        <Row label="Section 8"     value={zipG.section8}           color="green" last />
+        <Row label="Note"          value={zipG.marketNote} wrap />
+        <Row label="Rent today"    value={zipG.marketRentToday}    color="green" wrap />
+        <Row label="Rent improved" value={zipG.marketRentImproved} color="green" wrap />
+        <Row label="Section 8"     value={zipG.section8}           color="green" last wrap />
       </Card>
 
       {detroit && (
@@ -587,13 +587,16 @@ export default function App() {
     document.documentElement.style.colorScheme = "light";
   }, []);
 
+  // Start each tab at the top
+  useEffect(() => { window.scrollTo(0, 0); }, [activeTab]);
+
   return (
     <div style={{ minHeight:"100vh", background:C.pageBg,
       fontFamily:"system-ui, -apple-system, sans-serif", color:C.textPrimary }}>
 
-      {/* Fixed header */}
+      {/* Header stays pinned but takes up its own space, so it never covers the first card */}
       <div style={{ background:C.cardBg, borderBottom:`1px solid ${C.border}`,
-        position:"fixed", top:0, left:0, right:0, zIndex:100 }}>
+        position:"sticky", top:0, zIndex:100 }}>
         <div style={{ maxWidth:600, margin:"0 auto", padding:"14px 16px 0" }}>
           <div style={{ display:"flex", justifyContent:"space-between", alignItems:"flex-start", marginBottom:12 }}>
             <div>
@@ -621,8 +624,8 @@ export default function App() {
         </div>
       </div>
 
-      {/* Content pushed below fixed header */}
-      <div style={{ maxWidth:600, margin:"0 auto", padding:"90px 16px 48px" }}>
+      {/* Content */}
+      <div style={{ maxWidth:600, margin:"0 auto", padding:"16px 16px 48px" }}>
         {activeTab === "analyze" && (
           <AnalyzeTab inputs={inputs} set={set} setWhole={setWhole} setNum={setNum}
             reset={reset} setSavedDeals={setSavedDeals} results={results} />
